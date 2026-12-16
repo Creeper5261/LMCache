@@ -8,6 +8,9 @@ Valkey server is required.
 """
 
 # Standard
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from typing import Any, Optional
 import select
 import sys
@@ -197,7 +200,13 @@ from lmcache.v1.distributed.api import (  # noqa: E402
     MemoryLayoutDesc,
     ObjectKey,
 )
-from lmcache.v1.distributed.internal_api import L2AdapterListener  # noqa: E402
+from lmcache.v1.distributed.internal_api import (  # noqa: E402
+    L2AdapterListener,
+    L2StoreResult,
+)
+from lmcache.v1.distributed.l2_adapters.valkey.worker_pool import (  # noqa: E402
+    ValkeyWorkerPool,
+)
 from lmcache.v1.distributed.l2_adapters.valkey_l2_adapter import (  # noqa: E402
     ValkeyL2Adapter,
     ValkeyL2AdapterConfig,
@@ -222,6 +231,7 @@ class _RecordingListener(L2AdapterListener):
 
     def __init__(self) -> None:
         self.stored: list[list[ObjectKey]] = []
+        self.stored_sizes: list[list[int]] = []
         self.accessed: list[list[ObjectKey]] = []
         self.deleted: list[list[ObjectKey]] = []
         self.lock = threading.Lock()
@@ -229,6 +239,7 @@ class _RecordingListener(L2AdapterListener):
     def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         with self.lock:
             self.stored.append(list(keys))
+            self.stored_sizes.append(list(sizes))
 
     def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
         with self.lock:
@@ -380,8 +391,8 @@ def _make_config(**overrides: Any) -> ValkeyL2AdapterConfig:
 
 
 @pytest.fixture
-def adapter():
-    a = ValkeyL2Adapter(_make_config())
+def adapter(request: pytest.FixtureRequest) -> Iterator[ValkeyL2Adapter]:
+    a = ValkeyL2Adapter(_make_config(request_timeout=getattr(request, "param", 2.0)))
     yield a
     a.close()
 
@@ -553,6 +564,317 @@ class TestStore:
         # ``_notify_keys_stored`` should have fired with these keys.
         assert any(set(batch) == set(keys) for batch in listener.stored)
 
+    def test_repeated_store_same_size_preserves_accounting(
+        self, adapter: ValkeyL2Adapter
+    ) -> None:
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        key = create_object_key(10, cache_salt="tenant-a")
+        obj = create_memory_obj(size=16)
+        size = obj.get_size()
+
+        for _ in range(2):
+            result = _wait_for_store(adapter, adapter.submit_store_task([key], [obj]))
+            assert result.bytes_transferred() == size
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == size
+            assert usage.bytes_by_cache_salt == {"tenant-a": size}
+        assert listener.stored_sizes == [[size], [size]]
+
+    @pytest.mark.parametrize("reject_second", [False, True])
+    def test_duplicate_key_in_single_store_batch(
+        self,
+        adapter: ValkeyL2Adapter,
+        monkeypatch: pytest.MonkeyPatch,
+        reject_second: bool,
+    ) -> None:
+        key = create_object_key(11, cache_salt="tenant-a")
+        small, large = create_memory_obj(8), create_memory_obj(24)
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        submit = ValkeyWorkerPool.submit_set
+
+        def dispatch(pool: ValkeyWorkerPool, wire: str, data: memoryview) -> Future:
+            if reject_second and len(data) == large.get_size():
+                raise RuntimeError("SET dispatch rejected")
+            return submit(pool, wire, data)
+
+        monkeypatch.setattr(ValkeyWorkerPool, "submit_set", dispatch)
+        task = adapter.submit_store_task([key, key], [small, large])
+        result = _wait_for_store(adapter, task)
+        assert result.is_successful() == (not reject_second)
+        assert result.bytes_transferred() == (
+            0 if reject_second else small.get_size() + large.get_size()
+        )
+        size = (small if reject_second else large).get_size()
+        assert len(next(iter(_SERVER.store.values()))) == size
+        assert adapter.get_usage().bytes_by_cache_salt == {"tenant-a": size}
+        assert listener.stored_sizes == [[size]]
+
+    def test_overwrite_and_mixed_batch_accounting(
+        self, adapter: ValkeyL2Adapter
+    ) -> None:
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        k_same = create_object_key(12, cache_salt="tenant-a")
+        k_grow = create_object_key(13, cache_salt="tenant-a")
+        k_new = create_object_key(14, cache_salt="tenant-b")
+        small, large = create_memory_obj(8), create_memory_obj(32)
+        small_size, large_size = small.get_size(), large.get_size()
+
+        def store(keys: list[ObjectKey], objects: list[TensorMemoryObj]) -> None:
+            task = adapter.submit_store_task(keys, list(objects))
+            result = _wait_for_store(adapter, task)
+            sizes = [obj.get_size() for obj in objects]
+            assert result.bytes_transferred() == sum(sizes)
+            assert listener.stored[-1] == keys
+            assert listener.stored_sizes[-1] == sizes
+
+        def check_usage(expected: dict[str, int]) -> None:
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == sum(expected.values())
+            assert usage.bytes_by_cache_salt == expected
+
+        keys = [k_same, k_grow, k_new]
+        store([k_same, k_grow], [small, small])
+        check_usage({"tenant-a": 2 * small_size})
+        store(keys, [small, large, small])
+        check_usage({"tenant-a": small_size + large_size, "tenant-b": small_size})
+        store([k_grow], [small])
+        check_usage({"tenant-a": 2 * small_size, "tenant-b": small_size})
+        adapter.delete(keys)
+        check_usage({})
+
+    @pytest.mark.parametrize("outcome", ["success", "failed", "expired"])
+    def test_overlapping_stores(self, adapter: ValkeyL2Adapter, outcome: str) -> None:
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        key = create_object_key(15, cache_salt="tenant-a")
+        first_wire: bytes | None = None
+        small, large = create_memory_obj(8), create_memory_obj(32)
+        started, release = threading.Event(), threading.Event()
+
+        def gate(k: bytes) -> Exception | None:
+            nonlocal first_wire
+            if first_wire is None:
+                first_wire = k
+            if k == first_wire:
+                if started.is_set():
+                    return (
+                        RuntimeError("second SET failed")
+                        if outcome == "failed"
+                        else None
+                    )
+                started.set()
+                assert release.wait(5)
+            return None
+
+        _SERVER.faults["set"] = gate
+        try:
+            first = adapter.submit_store_task([key], [small])
+            assert started.wait(5)
+            second = adapter.submit_store_task([key], [large])
+            if outcome == "expired":
+                # L1 can reclaim the source after its read lock expires.
+                large.invalidate()
+            # A disjoint write must still make progress on the other worker.
+            other = create_object_key(16)
+            assert _wait_for_store(
+                adapter, adapter.submit_store_task([other], [small])
+            ).is_successful()
+            assert first_wire is not None and first_wire not in _SERVER.store
+            adapter.delete([other])
+        finally:
+            release.set()
+
+        results: dict[int, L2StoreResult] = {}
+        while len(results) < 2:
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            results.update(adapter.pop_completed_store_tasks())
+        assert results[first].is_successful()
+        fail_second = outcome != "success"
+        assert results[second].is_successful() == (not fail_second)
+        expected = (small if fail_second else large).get_size()
+        assert len(_SERVER.store[first_wire]) == expected
+        assert adapter.get_usage().bytes_by_cache_salt == {"tenant-a": expected}
+        assert listener.stored_sizes[1:] == (
+            [[small.get_size()]] if fail_second else [[small.get_size()], [expected]]
+        )
+
+    @pytest.mark.parametrize("adapter", [0.05], indirect=True)
+    def test_delete_between_stores(
+        self, adapter: ValkeyL2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key = create_object_key(17)
+        small, large = create_memory_obj(8), create_memory_obj(32)
+        entered, release = threading.Event(), threading.Event()
+        listener = _RecordingListener()
+        record = listener.on_l2_keys_stored
+
+        def publish(keys: list[ObjectKey], sizes: list[int]) -> None:
+            if sizes == [small.get_size()]:
+                with pytest.raises(RuntimeError, match="listener"):
+                    adapter.delete(keys)
+                with pytest.raises(RuntimeError, match="listener"):
+                    adapter.close()
+                entered.set()
+                assert release.wait(5)
+            record(keys, sizes)
+
+        monkeypatch.setattr(listener, "on_l2_keys_stored", publish)
+        adapter.register_listener(listener)
+        # A completed future can invoke its callback on the submitting thread.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                executor.submit(adapter.submit_store_task, [key], [small])
+                assert entered.wait(5)
+                adapter.delete([key, key])
+                last = adapter.submit_store_task([key], [large])
+                assert len(next(iter(_SERVER.store.values()))) == small.get_size()
+                assert not listener.deleted
+            finally:
+                release.set()
+        assert _wait_for_store(adapter, last).is_successful()
+        assert listener.deleted == [[key]]
+        assert listener.stored_sizes == [[small.get_size()], [large.get_size()]]
+        assert len(next(iter(_SERVER.store.values()))) == large.get_size()
+        assert adapter.get_usage().total_bytes_used == large.get_size()
+
+    @pytest.mark.parametrize("adapter", [0.05], indirect=True)
+    @pytest.mark.parametrize("hit", [True, False])
+    def test_completed_delete_does_not_publish_on_caller(
+        self, adapter: ValkeyL2Adapter, monkeypatch: pytest.MonkeyPatch, hit: bool
+    ) -> None:
+        """Even a DEL miss can release a queued SET with a slow listener."""
+        key, obj = create_object_key(22), create_memory_obj(8)
+        if hit:
+            _wait_for_store(adapter, adapter.submit_store_task([key], [obj]))
+        listener = _RecordingListener()
+        entered, release = threading.Event(), threading.Event()
+
+        def block(*_: object) -> None:
+            entered.set()
+            assert release.wait(5)
+
+        def delete(_: ValkeyWorkerPool, wire: str) -> Future[bool]:
+            reply: Future[bool] = Future()
+            reply.set_result(bool(_FakeGlideClient().delete([wire.encode()])))
+            # Queue the next write before the adapter registers its callback.
+            adapter.submit_store_task([key], [obj])
+            return reply
+
+        def store(_: ValkeyWorkerPool, wire: str, data: memoryview) -> Future[None]:
+            reply: Future[None] = Future()
+            _FakeGlideClient().set(wire.encode(), data)
+            reply.set_result(None)
+            return reply
+
+        event = "on_l2_keys_deleted" if hit else "on_l2_keys_stored"
+        monkeypatch.setattr(listener, event, block)
+        adapter.register_listener(listener)
+        monkeypatch.setattr(ValkeyWorkerPool, "submit_delete", delete)
+        monkeypatch.setattr(ValkeyWorkerPool, "submit_set", store)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                deletion = executor.submit(adapter.delete, [key])
+                assert entered.wait(5)
+                deletion.result(timeout=2)
+                if hit:
+                    assert not _SERVER.store
+                else:
+                    assert _SERVER.store
+            finally:
+                release.set()
+        assert wait_for_event_fd(adapter.get_store_event_fd())
+        assert adapter.get_usage().total_bytes_used == obj.get_size()
+        if not hit:
+            assert listener.deleted == [[key]]
+
+    @pytest.mark.parametrize("adapter", [0.05], indirect=True)
+    def test_pending_delete_keeps_reservation(
+        self, adapter: ValkeyL2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key = create_object_key(19)
+        small, large = create_memory_obj(8), create_memory_obj(32)
+        _wait_for_store(adapter, adapter.submit_store_task([key], [small]))
+        entered, release = threading.Event(), threading.Event()
+        delete = _FakeGlideClient.delete
+
+        def delay_reply(client: _FakeGlideClient, keys: list[bytes]) -> int:
+            removed = delete(client, keys)
+            entered.set()
+            assert release.wait(5)
+            return removed
+
+        monkeypatch.setattr(_FakeGlideClient, "delete", delay_reply)
+        # Keep the test bounded even if a regression waits forever on DEL.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                executor.submit(adapter.delete, [key]).result(timeout=2)
+                assert entered.wait(5)
+                assert not _SERVER.store
+                assert adapter.get_usage().total_bytes_used == small.get_size()
+                task = adapter.submit_store_task([key], [large])
+                assert not adapter.pop_completed_store_tasks()
+                closing = executor.submit(adapter.close)
+                with pytest.raises(TimeoutError, match="mutations still pending"):
+                    closing.result(timeout=2)
+                rejected = adapter.submit_store_task([key], [small])
+                assert not _wait_for_store(adapter, rejected).is_successful()
+            finally:
+                release.set()
+        assert _wait_for_store(adapter, task).is_successful()
+        assert adapter.get_usage().total_bytes_used == large.get_size()
+        adapter.close()
+
+    def test_inline_completions_do_not_recurse(
+        self, adapter: ValkeyL2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first: Future[None] = Future()
+        monkeypatch.setattr(ValkeyWorkerPool, "submit_set", lambda *_: first)
+        key, obj = create_object_key(21), create_memory_obj(8)
+        count = 1024
+        task = adapter.submit_store_task([key] * count, [obj] * count)
+        first.set_result(None)
+        assert (
+            _wait_for_store(adapter, task).bytes_transferred() == count * obj.get_size()
+        )
+        assert adapter.get_usage().total_bytes_used == obj.get_size()
+
+    def test_close_before_reservation(
+        self, adapter: ValkeyL2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        key, obj = create_object_key(20), create_memory_obj(8)
+        size = obj.get_size()
+
+        def close_first() -> int:
+            adapter.close()
+            return size
+
+        monkeypatch.setattr(obj, "get_size", close_first)
+        task = adapter.submit_store_task([key, key], [obj, obj])
+        assert not adapter.pop_completed_store_tasks()[task].is_successful()
+        assert not _SERVER.store
+
+    @pytest.mark.parametrize("expired", [False, True])
+    def test_failed_delete_preserves_size(
+        self, adapter: ValkeyL2Adapter, expired: bool
+    ) -> None:
+        key = create_object_key(18)
+        obj = create_memory_obj(8)
+        assert _wait_for_store(
+            adapter, adapter.submit_store_task([key], [obj])
+        ).is_successful()
+        _SERVER.faults["delete"] = RuntimeError("DEL failed")
+        adapter.delete([key])
+        assert adapter.get_usage().total_bytes_used == obj.get_size()
+        _SERVER.faults.clear()
+        if expired:
+            with closing(ValkeyL2Adapter(_make_config())) as peer:
+                peer.delete([key])
+        adapter.delete([key])
+        assert adapter.get_usage().total_bytes_used == 0
+
 
 class TestLookupAndLock:
     def test_lookup_after_store(self, adapter):
@@ -644,9 +966,18 @@ class TestDelete:
         )
         assert not any(bm.test(i) for i in range(len(keys)))
 
-    def test_delete_unknown_keys_is_noop(self, adapter):
-        # Should not raise even though the keys were never stored.
-        adapter.delete([create_object_key(999)])
+    def test_delete_untracked_miss_notifies_without_charging(
+        self, adapter: ValkeyL2Adapter
+    ) -> None:
+        """The coordinator can track a key that this adapter never stored."""
+        live, missing = create_object_key(1), create_object_key(2)
+        obj = create_memory_obj(8)
+        _wait_for_store(adapter, adapter.submit_store_task([live], [obj]))
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        adapter.delete([missing])
+        assert listener.deleted == [[missing]]
+        assert adapter.get_usage().total_bytes_used == obj.get_size()
 
     def test_lock_blocks_delete(self, adapter):
         """A key pinned by an in-flight lookup must not be deleted."""

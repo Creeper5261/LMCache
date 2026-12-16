@@ -27,6 +27,7 @@ use Valkey never need it.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Optional
 import inspect
@@ -539,6 +540,20 @@ class ValkeyWorkerPool:
     def submit_exists(self, key_str: str) -> Future:
         """Submit an EXISTS; the future resolves to ``bool``."""
         return self._executor.submit(self._do_exists, key_str)
+
+    def submit_callback(self, callback: Callable[[], None]) -> Future[None]:
+        """Schedule a completion callback on a worker.
+
+        Args:
+            callback: Function to run without arguments.
+
+        Returns:
+            A future that completes when the callback returns or raises.
+
+        Raises:
+            RuntimeError: If the executor no longer accepts work.
+        """
+        return self._executor.submit(callback)
 
     def submit_delete(self, key_str: str) -> Future:
         """Submit a DEL; the future resolves to ``bool`` (removed?)."""

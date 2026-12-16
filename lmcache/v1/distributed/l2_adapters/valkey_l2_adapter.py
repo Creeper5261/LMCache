@@ -29,7 +29,7 @@ from __future__ import annotations
 # Standard
 from collections import defaultdict
 from collections.abc import Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
 import functools
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -511,9 +512,8 @@ class _SubmitTaskBatchState:
     ``remaining`` to zero) is responsible for publishing the result and
     signalling the event fd.
 
-    ``sizes`` is only populated for store batches — load/lookup/delete
-    batches leave it as an empty list because byte accounting is not
-    needed in those paths.
+    Only SET batches carry ``sizes``. DEL uses the last recorded size and
+    has no public task ID or event fd.
     """
 
     task_id: L2TaskId
@@ -606,11 +606,14 @@ class ValkeyL2Adapter(L2AdapterInterface):
         # Client-side lock refcounts (in-flight lookups pin keys).
         self._locked_keys: dict[ObjectKey, int] = defaultdict(int)
 
-        # Stored sizes, so delete can report accurate per-key byte deltas.
+        # Last confirmed size for each locally tracked placement.
         # NOTE: grows unbounded under server-side eviction (delete is never
         # called); shared across remote adapters, best fixed in the base class.
         self._key_sizes: dict[ObjectKey, int] = {}
-
+        # Reserve each key through publication, not just through wire I/O.
+        self._mutations: dict[ObjectKey, Future] = {}
+        self._callbacks = threading.local()
+        self._resources_closed = False
         self._next_task_id: L2TaskId = 0
         self._lock: threading.Lock = threading.Lock()
 
@@ -680,6 +683,17 @@ class ValkeyL2Adapter(L2AdapterInterface):
     # Store Interface
     # ---------------------------------------------------------------
 
+    def _reserve(
+        self, keys: list[ObjectKey], done: Future
+    ) -> dict[ObjectKey, Future] | None:
+        """Reserve all keys in one order, or reject the batch during shutdown."""
+        with self._lock:
+            if self._closed:
+                return None
+            previous = {k: self._mutations[k] for k in keys if k in self._mutations}
+            self._mutations.update(dict.fromkeys(keys, done))
+        return previous
+
     def submit_store_task(
         self,
         keys: list[ObjectKey],
@@ -687,14 +701,15 @@ class ValkeyL2Adapter(L2AdapterInterface):
     ) -> L2TaskId:
         """Submit a non-blocking batch SET to Valkey.
 
-        Each key is dispatched as an independent ``Future`` to the
-        worker pool. When the final per-key future completes, the
-        adapter publishes an ``L2StoreResult`` whose
-        ``bytes_transferred`` reflects only the keys that actually
-        wrote (partial failures are accounted correctly).
+        Disjoint keys run in parallel. Failed batches report zero transferred
+        bytes, but successful writes still update usage and placement.
 
-        If the adapter is closed, or the pool rejects a dispatch, the
-        task completes immediately as a failure rather than hanging.
+        Args:
+            keys: Destination keys in submission order.
+            objects: One source buffer per key, valid until task completion.
+
+        Returns:
+            The task ID for polling the batch result.
 
         Raises:
             ValueError: If ``keys`` and ``objects`` differ in length.
@@ -708,23 +723,15 @@ class ValkeyL2Adapter(L2AdapterInterface):
         with self._lock:
             task_id = self._new_task_id()
 
-        if self._closed:
-            logger.warning(
-                "submit_store_task on a closed ValkeyL2Adapter; failing task"
-            )
-            with self._lock:
-                self._completed_stores[task_id] = L2StoreResult(False, 0)
-            self._store_efd.notify()
-            return task_id
-
-        if not keys:
-            with self._lock:
-                self._completed_stores[task_id] = L2StoreResult(True, 0)
-            self._store_efd.notify()
-            return task_id
-
-        wire_keys = [self._wire_key(k) for k in keys]
         sizes = [obj.get_size() for obj in objects]
+        done: Future[None] = Future()
+        previous = self._reserve(keys, done)
+        if previous is None or not keys:
+            with self._lock:
+                self._completed_stores[task_id] = L2StoreResult(previous is not None, 0)
+                if not self._resources_closed:
+                    self._store_efd.notify()
+            return task_id
 
         batch = _SubmitTaskBatchState(
             task_id=task_id,
@@ -734,92 +741,164 @@ class ValkeyL2Adapter(L2AdapterInterface):
             sizes=sizes,
         )
 
-        launched = 0
-        try:
-            for i in range(len(keys)):
-                fut = self._pool.submit_set(wire_keys[i], objects[i].byte_array)
-                # partial binds this key's batch+index; the future is passed
-                # last by add_done_callback.
-                fut.add_done_callback(functools.partial(self._on_store_done, batch, i))
-                launched = i + 1
-        except Exception as e:
-            logger.error(
-                "Valkey SET dispatch failed after %d/%d keys (task_id=%d): %s",
-                launched,
-                len(keys),
-                task_id,
-                e,
-            )
-            if batch.settle_unlaunched(launched):
-                self._finalize_store(batch)
-
+        self._dispatch(batch, previous, done, objects)
         return task_id
 
-    def _on_store_done(
-        self, batch: _SubmitTaskBatchState, idx: int, fut: Future
+    def _dispatch(
+        self,
+        batch: _SubmitTaskBatchState,
+        previous: dict[ObjectKey, Future],
+        done: Future,
+        objects: list[MemoryObj] | None,
     ) -> None:
-        """Per-key callback for a store batch; finalizes when last done.
+        """Chain duplicate SETs within a batch. Other batches wait for publication."""
+        last = {k: i for i, k in enumerate(batch.keys)}
+        for i, key in enumerate(batch.keys):
+            step = done if last[key] == i else Future()
+            obj = objects[i] if objects is not None else None
+            start = functools.partial(self._start_mutation, batch, i, obj, step, done)
+            if key in previous:
+                previous[key].add_done_callback(start)
+            else:
+                start()
+            previous[key] = step
 
-        Runs in the worker thread that completed ``fut``. A cancelled or
-        failed future is recorded as a per-key failure; the callback
-        never re-raises (so it always decrements the batch counter and
-        the batch can never hang).
-        """
-        if fut.cancelled():
-            ok = False
-            logger.warning(
-                "Valkey SET cancelled (batch task_id=%d, key idx=%d)",
-                batch.task_id,
-                idx,
-            )
-        else:
-            exc = fut.exception()
-            ok = exc is None
-            if not ok:
-                logger.warning(
-                    "Valkey SET failed (batch task_id=%d, key idx=%d): %s",
-                    batch.task_id,
-                    idx,
-                    exc,
-                )
+    def _start_mutation(
+        self,
+        batch: _SubmitTaskBatchState,
+        idx: int,
+        obj: MemoryObj | None,
+        step: Future,
+        done: Future,
+        _previous: Future | None = None,
+    ) -> None:
+        """Start I/O without waiting on the worker that finished the previous op."""
+        key = batch.keys[idx]
+        try:
+            if obj is not None and _previous is not None and not obj.is_valid():
+                # L1 may have reclaimed this buffer while the SET was queued.
+                fut: Future[bool | None] = Future()
+                fut.cancel()
+            elif obj is not None:
+                fut = self._pool.submit_set(self._wire_key(key), obj.byte_array)
+            else:
+                with self._lock:
+                    pinned = self._locked_keys.get(key, 0)
+                if pinned:
+                    fut = Future()
+                    fut.cancel()
+                else:
+                    fut = self._pool.submit_delete(self._wire_key(key))
+        except Exception as exc:
+            fut = Future()
+            fut.set_exception(exc)
+        fut.add_done_callback(
+            functools.partial(self._on_mutation_done, batch, idx, step, done)
+        )
+
+    def _on_mutation_done(
+        self,
+        batch: _SubmitTaskBatchState,
+        idx: int,
+        step: Future,
+        done: Future,
+        fut: Future,
+    ) -> None:
+        """Settle a SET or DEL, publishing once before releasing the batch."""
+        ok = False
+        if not fut.cancelled():
+            try:
+                # DEL=0 confirms absence too. The coordinator may track a key
+                # that this process never charged.
+                fut.result()
+                ok = True
+            except Exception as exc:
+                logger.warning("Valkey mutation failed for key idx %d: %s", idx, exc)
         with batch.lock:
             batch.per_key_ok[idx] = ok
             batch.remaining -= 1
-            done = batch.remaining == 0
-        if done:
-            self._finalize_store(batch)
+            final = batch.remaining == 0
+        if step is not done:
+            self._signal(step)
+        if not final:
+            return
+        # add_done_callback may run inline on the eviction thread. Never
+        # run listeners there. Even a miss can start a queued SET inline.
+        if not batch.sizes:
+            try:
+                self._pool.submit_callback(
+                    functools.partial(self._publish_batch, batch, done)
+                )
+                return
+            except RuntimeError:
+                # Pool shutdown normally waits for us. Still settle confirmed
+                # writes if the executor unexpectedly rejects the callback.
+                logger.exception("Valkey publication dispatch failed")
+        self._publish_batch(batch, done)
+
+    def _publish_batch(self, batch: _SubmitTaskBatchState, done: Future) -> None:
+        """Keep overlapping operations queued through listener notification."""
+        nested = getattr(self._callbacks, "publishing", False)
+        self._callbacks.publishing = True
+        try:
+            if batch.sizes:
+                self._finalize_store(batch)
+            else:
+                deleted = [
+                    k for k, ok in zip(batch.keys, batch.per_key_ok, strict=True) if ok
+                ]
+                if deleted:
+                    with self._lock:
+                        sizes = [self._key_sizes.pop(k, 0) for k in deleted]
+                    self._notify_keys_deleted(deleted, sizes)
+        except Exception:
+            logger.exception("Valkey mutation notification failed")
+        finally:
+            self._callbacks.publishing = nested
+            with self._lock:
+                for key in batch.keys:
+                    if self._mutations.get(key) is done:
+                        del self._mutations[key]
+            self._signal(done)
+
+    def _signal(self, done: Future) -> None:
+        # Future callbacks run inline. Drain iteratively if dispatch fails or
+        # the next operation has already completed when we attach its callback.
+        if hasattr(self._callbacks, "ready"):
+            self._callbacks.ready.append(done)
+            return
+        self._callbacks.ready = [done]
+        try:
+            for ready in self._callbacks.ready:
+                ready.set_result(None)
+        finally:
+            del self._callbacks.ready
 
     def _finalize_store(self, batch: _SubmitTaskBatchState) -> None:
-        """Publish the final ``L2StoreResult`` for ``batch``.
-
-        Accounting (``_notify_keys_stored``) is fired outside
-        ``self._lock`` so a slow listener cannot stall the next submit.
-        """
-        all_ok = all(batch.per_key_ok)
-
-        stored_keys: list[ObjectKey] = []
-        stored_sizes: list[int] = []
-        bytes_transferred = 0
-        with self._lock:
-            for k, sz, ok in zip(
-                batch.keys, batch.sizes, batch.per_key_ok, strict=True
-            ):
-                if not ok:
-                    continue
-                stored_keys.append(k)
-                if k in self._key_sizes:
-                    stored_sizes.append(0)
-                else:
-                    self._key_sizes[k] = sz
-                    stored_sizes.append(sz)
-                    bytes_transferred += sz
-            self._completed_stores[batch.task_id] = L2StoreResult(
-                all_ok, bytes_transferred
-            )
-
-        if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
-        self._store_efd.notify()
+        # Last successful SET wins. Count all transfers, but charge each
+        # key once and publish absolute sizes to coordinator upsert consumers.
+        stored = {}
+        transferred = 0
+        for key, size, ok in zip(
+            batch.keys, batch.sizes, batch.per_key_ok, strict=True
+        ):
+            if ok:
+                stored[key] = size
+                transferred += size
+        try:
+            if stored:
+                keys = list(stored)
+                with self._lock:
+                    deltas = [stored[k] - self._key_sizes.get(k, 0) for k in keys]
+                    self._key_sizes.update(stored)
+                self._record_stored_bytes(keys, deltas)
+                self._publish_keys_stored(keys, list(stored.values()))
+        finally:
+            with self._lock:
+                self._completed_stores[batch.task_id] = L2StoreResult(
+                    all(batch.per_key_ok), transferred
+                )
+            self._store_efd.notify()
 
     def pop_completed_store_tasks(
         self,
@@ -1142,53 +1221,33 @@ class ValkeyL2Adapter(L2AdapterInterface):
     # ---------------------------------------------------------------
 
     def delete(self, keys: list[ObjectKey]) -> None:
-        """Synchronously delete a batch of keys from Valkey.
+        """Queue one DEL per distinct key and wait up to request_timeout.
 
-        Locked keys (pinned by an in-flight lookup/load) are skipped —
-        deleting a value mid-read would corrupt the load. The remaining
-        keys are deleted; blocks until each per-key future completes or
-        ``request_timeout`` is hit. Only keys whose DEL actually removed a
-        value (glide returns ``1``) are reported via
-        ``_notify_keys_deleted`` with their original stored size from
-        ``_key_sizes``. A closed adapter deletes nothing.
+        A pending DEL keeps its reservation and charge until its callback runs.
+        Pinned keys are skipped when the request reaches the front of the queue.
+
+        Args:
+            keys: Candidate keys for eviction.
+
+        Raises:
+            RuntimeError: If called synchronously from a mutation listener.
         """
         if not keys:
             return
-
-        if self._closed:
-            logger.warning("delete on a closed ValkeyL2Adapter; ignoring")
+        if getattr(self._callbacks, "publishing", False):
+            raise RuntimeError("Cannot delete from a Valkey mutation listener")
+        keys = list(dict.fromkeys(keys))
+        done: Future[None] = Future()
+        previous = self._reserve(keys, done)
+        if previous is None:
             return
-
-        # Skip keys currently pinned by a read; same convention as the
-        # other L2 adapters (e.g. S3).
-        with self._lock:
-            deletable = [k for k in keys if self._locked_keys.get(k, 0) == 0]
-        if not deletable:
-            return
-
-        wire_keys = [self._wire_key(k) for k in deletable]
-        futures = [self._pool.submit_delete(wk) for wk in wire_keys]
-
-        deleted_keys: list[ObjectKey] = []
-        deleted_sizes: list[int] = []
-        for i, fut in enumerate(futures):
-            try:
-                deleted = bool(fut.result(timeout=self._config.request_timeout))
-            except Exception as e:
-                logger.warning("Valkey DEL failed for key idx %d: %s", i, e)
-                continue
-            if not deleted:
-                continue
-            deleted_keys.append(deletable[i])
-            with self._lock:
-                size = self._key_sizes.pop(deletable[i], 0)
-            deleted_sizes.append(size)
-
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        batch = _SubmitTaskBatchState(-1, len(keys), [False] * len(keys), keys)
+        self._dispatch(batch, previous, done, None)
+        if wait([done], timeout=self._config.request_timeout).not_done:
+            logger.warning("Valkey delete still pending after request_timeout")
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``; the base
-    # class maintains totals from ``_notify_keys_stored`` /
+    # class maintains totals from ``_record_stored_bytes`` /
     # ``_notify_keys_deleted`` so no override is needed.
 
     def report_status(self) -> dict[str, Any]:
@@ -1229,17 +1288,28 @@ class ValkeyL2Adapter(L2AdapterInterface):
     def close(self) -> None:
         """Close the worker pool (and its glide clients) and event fds.
 
-        Idempotent so a double-close never submits to a shut-down
-        executor. ``close`` is a lifecycle call from a single owner, not
-        contended with ``submit_*`` — no lock is needed.
+        The single lifecycle owner stops controllers first. If a mutation
+        still owns L1 buffers, keep resources alive so the owner can retry.
+
+        Raises:
+            RuntimeError: If called synchronously from a mutation listener.
+            TimeoutError: If mutations do not drain within request_timeout.
         """
-        if self._closed:
-            return
-        self._closed = True
+        if getattr(self._callbacks, "publishing", False):
+            raise RuntimeError("Cannot close from a Valkey mutation listener")
+        with self._lock:
+            if self._resources_closed:
+                return
+            self._closed = True
+            pending = set(self._mutations.values())
+        if wait(pending, timeout=self._config.request_timeout).not_done:
+            raise LMCacheTimeoutError("Valkey mutations still pending during close")
         self._pool.close()
-        self._store_efd.close()
-        self._lookup_efd.close()
-        self._load_efd.close()
+        with self._lock:
+            self._store_efd.close()
+            self._lookup_efd.close()
+            self._load_efd.close()
+            self._resources_closed = True
         logger.info("ValkeyL2Adapter closed")
 
     def _new_task_id(self) -> L2TaskId:
